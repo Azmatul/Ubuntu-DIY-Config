@@ -1,0 +1,223 @@
+
+
+====================================================================
+DISK SPIN-DOWN / DYNAMIC DIRTY-WRITEBACK SETUP
+(Event-driven, inotify-based, for sdb + sdc HDDs)
+====================================================================
+
+PURPOSE:
+Keep HDDs (sdb, sdc) spun down / idle most of the time to save power,
+but instantly switch to fast-flush mode when actual file activity
+happens (copying, gaming, etc.) so nothing sits unwritten too long.
+
+Drive layout this was built for:
+  sdb (931.5G) -> sdb1 /mnt/MEDIA_2.21
+                  sdb2 /mnt/MEDIA_2.31
+                  sdb3 /mnt/U_Game
+  sdc (931.5G) -> sdc1 /mnt/MEDIA_1.1
+                  sdc2 /mnt/MEDIA1.21
+
+If drive letters change after a reset (check with `lsblk`), update
+paths in Part 3 below accordingly.
+
+====================================================================
+PART 1: sysctl baseline config (idle profile, loads every boot)
+====================================================================
+
+File: /etc/sysctl.d/99-disk-spindown.conf
+
+sudo nano /etc/sysctl.d/99-disk-spindown.conf
+
+--- paste this content ---
+vm.dirty_writeback_centisecs = 6000
+vm.dirty_expire_centisecs = 6000
+vm.dirty_ratio = 60
+vm.dirty_background_ratio = 30
+fs.inotify.max_user_watches = 524288
+--- end ---
+
+Apply immediately:
+  sudo sysctl --system
+
+Verify:
+  sysctl vm.dirty_ratio vm.dirty_background_ratio vm.dirty_writeback_centisecs vm.dirty_expire_centisecs fs.inotify.max_user_watches
+
+NOTE: fs.inotify.max_user_watches raised to 524288 because U_Game and
+MEDIA folders can have thousands of subfolders; default limit
+(8192-65536) can silently stop inotify from watching new dirs if
+exceeded.
+
+====================================================================
+PART 2: Install inotify-tools
+====================================================================
+
+sudo apt install inotify-tools
+
+Check it installed correctly:
+  which inotifywait
+
+====================================================================
+PART 3: The toggle script (event-driven, watches file writes directly)
+====================================================================
+
+File: /usr/local/bin/disk-mode-toggle.sh
+
+sudo nano /usr/local/bin/disk-mode-toggle.sh
+
+--- paste this content ---
+#!/bin/bash
+
+# Mount points to watch for write activity
+WATCH_PATHS=(
+    "/mnt/MEDIA_2.21"
+    "/mnt/MEDIA_2.31"
+    "/mnt/U_Game"
+    "/mnt/MEDIA_1.1"
+    "/mnt/MEDIA1.21"
+)
+
+IDLE_TIMEOUT=30   # seconds of silence before reverting to idle mode
+MODE="idle"
+LAST_EVENT=$(date +%s)
+
+set_active() {
+    if [ "$MODE" != "active" ]; then
+        sysctl -w vm.dirty_writeback_centisecs=100 vm.dirty_expire_centisecs=200 > /dev/null
+        MODE="active"
+        logger "disk-mode-toggle: switched to ACTIVE"
+    fi
+}
+
+set_idle() {
+    if [ "$MODE" != "idle" ]; then
+        sysctl -w vm.dirty_writeback_centisecs=6000 vm.dirty_expire_centisecs=6000 > /dev/null
+        MODE="idle"
+        logger "disk-mode-toggle: switched to IDLE"
+    fi
+}
+
+# Background watchdog: reverts to idle if no events for IDLE_TIMEOUT seconds
+idle_watchdog() {
+    while true; do
+        sleep 5
+        NOW=$(date +%s)
+        if [ $((NOW - LAST_EVENT)) -ge "$IDLE_TIMEOUT" ]; then
+            set_idle
+        fi
+    done
+}
+
+idle_watchdog &
+
+# Main event loop: fires instantly on any write/create/close_write event
+inotifywait -m -r -e modify,create,close_write,moved_to "${WATCH_PATHS[@]}" |
+while read -r path action file; do
+    LAST_EVENT=$(date +%s)
+    set_active
+done
+--- end ---
+
+Make executable:
+  sudo chmod +x /usr/local/bin/disk-mode-toggle.sh
+
+Sanity check it's not empty:
+  cat /usr/local/bin/disk-mode-toggle.sh
+  ls -la /usr/local/bin/disk-mode-toggle.sh   (should show -rwxr-xr-x)
+
+====================================================================
+PART 4: systemd service (auto-start on boot, auto-restart if it dies)
+====================================================================
+
+File: /etc/systemd/system/disk-mode-toggle.service
+
+sudo nano /etc/systemd/system/disk-mode-toggle.service
+
+--- paste this content ---
+[Unit]
+Description=Event-driven dirty writeback tuning based on disk activity
+After=multi-user.target local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/disk-mode-toggle.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+--- end ---
+
+Enable + start (this is the important one -- use enable --now,
+NOT just "restart", if the service doesn't exist yet):
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now disk-mode-toggle.service
+
+Check status:
+  sudo systemctl status disk-mode-toggle.service
+
+Healthy process tree looks like:
+  disk-mode-toggle.sh (main)
+   +- disk-mode-toggle.sh (idle_watchdog subshell)
+   +- inotifywait -m -r -e ... (the 5 mount points)
+   +- disk-mode-toggle.sh (while read loop)
+   +- sleep 5 (watchdog's current wait)
+
+====================================================================
+PART 5: Test it actually works
+====================================================================
+
+Terminal 1 (watch live logs):
+  journalctl -u disk-mode-toggle.service -f
+
+Terminal 2 (trigger activity):
+  touch /mnt/MEDIA_1.1/test.txt
+
+Expected in Terminal 1:
+  disk-mode-toggle: switched to ACTIVE
+  (then, after ~30 sec of no further activity)
+  disk-mode-toggle: switched to IDLE
+
+If both lines appear, everything is working correctly.
+
+====================================================================
+PART 6: Backup these files so a reset doesn't wipe it again
+====================================================================
+
+Run this after everything is confirmed working, to save a copy
+somewhere that survives OS reinstalls:
+
+  mkdir -p /mnt/MEDIA_1.1/system-config-backup
+  cp /etc/systemd/system/disk-mode-toggle.service /mnt/MEDIA_1.1/system-config-backup/
+  cp /usr/local/bin/disk-mode-toggle.sh /mnt/MEDIA_1.1/system-config-backup/
+  cp /etc/sysctl.d/99-disk-spindown.conf /mnt/MEDIA_1.1/system-config-backup/
+
+TO RESTORE AFTER A RESET (fastest path, skip Parts 1/3/4 rewriting):
+  sudo cp /mnt/MEDIA_1.1/system-config-backup/99-disk-spindown.conf /etc/sysctl.d/
+  sudo cp /mnt/MEDIA_1.1/system-config-backup/disk-mode-toggle.sh /usr/local/bin/
+  sudo cp /mnt/MEDIA_1.1/system-config-backup/disk-mode-toggle.service /etc/systemd/system/
+  sudo chmod +x /usr/local/bin/disk-mode-toggle.sh
+  sudo apt install inotify-tools   (if not already installed)
+  sudo sysctl --system
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now disk-mode-toggle.service
+
+====================================================================
+NOTES / THINGS THAT CAN BREAK THIS
+====================================================================
+
+- Survives: normal reboot, normal apt update/upgrade (these files are
+  in custom/local paths, not package-managed).
+- Does NOT survive: full OS reinstall, apt purge of core system,
+  Timeshift/snapshot rollback to a point before this was set up,
+  possibly aggressive Ubuntu release upgrades (24.04 -> 26.04 etc).
+  This is almost certainly what happened last time (script went
+  empty, service file disappeared).
+- If drive letters sdb/sdc change after a reset, run `lsblk` and
+  update WATCH_PATHS in the script if mount points moved.
+- If inotifywait silently stops picking up new folders, check
+  fs.inotify.max_user_watches wasn't reset back down to default.
+- IDLE_TIMEOUT=30 (seconds) can be tuned -- lower = faster drop back
+  to power-saving idle mode after activity stops, higher = fewer
+  mode flips if you have bursty short activity.
+====================================================================
