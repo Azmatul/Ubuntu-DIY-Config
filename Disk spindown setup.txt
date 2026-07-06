@@ -71,7 +71,6 @@ sudo nano /usr/local/bin/disk-mode-toggle.sh
 WATCH_PATHS=(
     "/mnt/MEDIA_2.21"
     "/mnt/MEDIA_2.31"
-    "/mnt/U_Game"
     "/mnt/MEDIA_1.1"
     "/mnt/MEDIA1.21"
 )
